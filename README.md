@@ -125,30 +125,22 @@ All analyses are restricted to the Global Mangrove Watch (GMW v3.0, 2020 epoch) 
 
 ---
 
-## 6. Repository Structure (Planned)
+6. Repository Structure
 
-```text
 .
-├── data/                   # Instructions and small helper layers (no raw satellite data)
-├── scripts/
-│   ├── 01_preprocessing/   # Landsat compositing, masking, index generation
-│   ├── 02_landtrendr/      # LandTrendr configuration, disturbance extraction, patch metrics
-│   ├── 03_drivers_logistic/# Sampling, covariate extraction, logistic models, diagnostics
-│   ├── 04_climate_productivity/  # Ridge + GAM models, vulnerability index construction
-│   └── 05_figures_tables/  # Reproducible code for figures and tables in the manuscript
-├── notebooks/              # Optional exploratory analyses and QA/QC checks
-├── outputs/                # Scripts to regenerate summary rasters, tables and maps
-└── misc/                   # Shared helper functions and utilities
+├── data/                        # Instructions, small helper layers, and metadata (no raw satellite data)
+├── methodology/                 # Reproducible analysis pipeline (all core scripts)
+│   ├── 01_preprocessing/        # Landsat compositing, masking, index generation
+│   ├── 02_landtrendr/           # LandTrendr configuration, disturbance extraction, patch metrics
+│   ├── 03_drivers_logistic/     # Sampling, covariate extraction, logistic models, attribution diagnostics
+│   ├── 04_climate_productivity/ # Ridge + GAM models, climate–productivity gradients, vulnerability index
+│   └── 05_figures_tables/       # Code to regenerate all manuscript figures and tables
 
 
 How to Cite
 
-Once the manuscript is accepted, please cite the published article. A provisional citation format is:
-
-[Author(s)], Year. Diagnosing mangrove degradation and climate–productivity vulnerability in Sarawak, Malaysian Borneo. [Journal], [volume], [pages].
+Once the manuscript is accepted, please cite the published article. 
 
 A BibTeX entry and DOI will be added here after publication.
 
-Contact
 
-For questions about the methods, data processing pipeline or reuse of the analysis workflow, please contact the corresponding author(s) listed in the manuscript.
