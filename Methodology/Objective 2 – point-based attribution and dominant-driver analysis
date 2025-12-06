@@ -1,0 +1,703 @@
+# =========================================================
+# 02_point_based_attribution_pipeline.R
+# Objective 2: Attribution analysis and dominant-driver mapping
+#
+# Steps:
+#  1) Build stable mangrove mask and YOD bins (recent disturbances)
+#  2) Draw balanced, stratified samples (disturbed vs. stable, by YOD bin)
+#  3) Extract static predictors at sampled points (means + GHSL + distances)
+#  4) Clean NAs and attach disturbance year t0
+#  5) Extract event-year (t0) values from stacks and compute anomalies
+#  6) Assemble standardised modelling table
+#  7) Fit logistic model (+ 5-fold CV)
+#  8) Dominant-driver attribution at sample level
+#  9) Figures & tables for the driver analysis
+# =========================================================
+
+rm(list = ls(all = TRUE)); gc()
+options(scipen = 999)
+
+library(terra)
+library(sf)
+library(dplyr)
+library(readr)
+library(stringr)
+library(tidyr)
+library(ggplot2)
+library(pROC)
+library(patchwork)
+
+set.seed(42)
+theme_set(theme_bw(base_size = 11))
+
+terraOptions(memfrac = 0.8)
+
+dir.create("Outputs", recursive = TRUE, showWarnings = FALSE)
+dir.create("Outputs/Core", recursive = TRUE, showWarnings = FALSE)
+dir.create("Outputs/Samples", recursive = TRUE, showWarnings = FALSE)
+dir.create("Outputs/ModelData", recursive = TRUE, showWarnings = FALSE)
+dir.create("Outputs/ModelResults", recursive = TRUE, showWarnings = FALSE)
+dir.create("Outputs/Attribution", recursive = TRUE, showWarnings = FALSE)
+dir.create("Outputs/Figures",  recursive = TRUE, showWarnings = FALSE)
+dir.create("Outputs/Tables",   recursive = TRUE, showWarnings = FALSE)
+
+# ---------------------------------------------------------
+# 1. Stable mask and recent YOD bins
+# ---------------------------------------------------------
+tsd   <- rast("Outputs/tsd_years.tif")                       # continuous TSD (years)
+ever  <- rast("Outputs/rasters_filtered/ever_disturbed_filtered.tif")  # 1/NA
+lt    <- rast("Outputs/Core/landtendr_mang.tif")[["yod"]]    # LandTrendr YOD
+
+ref_year <- as.integer(global(lt, "max", na.rm = TRUE)[1, 1])  # should be 2023
+
+# last-event YOD from TSD, restricted to filtered footprint
+yod_last     <- round(ref_year - tsd)
+yod_last_fil <- mask(yod_last, ever)
+
+writeRaster(
+  yod_last_fil,
+  "Outputs/Core/yod_last_filtered.tif",
+  overwrite = TRUE, datatype = "INT2S",
+  gdal = c("COMPRESS=LZW", "TILED=YES")
+)
+
+# stable mangrove mask (never disturbed under filters)
+mask_mg     <- rast("Outputs/Core/mangrove_mask_1NA.tif")       # 1/NA
+stable_mask <- mask(mask_mg, ever, inverse = TRUE)              # 1 where mangrove==1 & ever==NA
+
+writeRaster(
+  stable_mask,
+  "Outputs/Core/stable_mask_1NA.tif",
+  overwrite = TRUE, datatype = "INT1U",
+  gdal = c("COMPRESS=LZW", "TILED=YES")
+)
+
+# YOD bins for recent escalation period: 1=2010–2012, 2=2013–2016, 3=2017–2019, 4=2020–ref_year
+yod_target <- ifel(yod_last_fil >= 2010 & yod_last_fil <= ref_year, yod_last_fil, NA)
+
+rcl_recent <- matrix(c(
+  2010, 2012, 1,
+  2012, 2016, 2,
+  2016, 2019, 3,
+  2019, ref_year, 4
+), ncol = 3, byrow = TRUE)
+
+yod_bins_recent <- classify(yod_target, rcl = rcl_recent)
+
+levels(yod_bins_recent) <- data.frame(
+  id    = 1:4,
+  class = c("2010–2012", "2013–2016", "2017–2019", paste0("2020–", ref_year))
+)
+
+writeRaster(
+  yod_bins_recent,
+  "Outputs/Core/yod_bins_recent.tif",
+  overwrite = TRUE, datatype = "INT1U",
+  gdal = c("COMPRESS=LZW", "TILED=YES")
+)
+
+cat("Saved:\n",
+    " - Outputs/Core/yod_last_filtered.tif\n",
+    " - Outputs/Core/stable_mask_1NA.tif\n",
+    " - Outputs/Core/yod_bins_recent.tif\n")
+
+# ---------------------------------------------------------
+# 2. Balanced stratified sampling (disturbed vs. stable)
+# ---------------------------------------------------------
+yod_bins <- rast("Outputs/Core/yod_bins_recent.tif")
+stable   <- rast("Outputs/Core/stable_mask_1NA.tif")
+
+out_samp_dir <- "Outputs/Samples"
+
+bin_ids <- sort(na.omit(unique(values(yod_bins))))
+dist_counts <- sapply(bin_ids, function(i) {
+  global(ifel(yod_bins == i, 1, NA), "sum", na.rm = TRUE)[1, 1]
+})
+
+target_per_bin <- 1500L
+sizes <- pmin(target_per_bin, dist_counts)
+
+stable_total <- global(stable, "sum", na.rm = TRUE)[1, 1]
+if (sum(sizes) > stable_total) {
+  scale <- stable_total / sum(sizes)
+  sizes <- pmax(1L, floor(sizes * scale))
+}
+
+dist_list <- list()
+stab_list <- list()
+
+for (j in seq_along(bin_ids)) {
+  i <- bin_ids[j]
+  n <- sizes[j]
+  if (is.na(n) || n == 0) next
+  
+  m_dist <- ifel(yod_bins == i, 1, NA)
+  
+  pts_d <- spatSample(m_dist,   size = n, method = "random", as.points = TRUE, na.rm = TRUE)
+  pts_s <- spatSample(stable,   size = n, method = "random", as.points = TRUE, na.rm = TRUE)
+  
+  pts_d$bin   <- i; pts_d$class <- "disturbed"
+  pts_s$bin   <- i; pts_s$class <- "stable"
+  
+  dist_list[[j]] <- pts_d
+  stab_list[[j]] <- pts_s
+}
+
+dist_all <- do.call(rbind, dist_list)
+stab_all <- do.call(rbind, stab_list)
+all_pts  <- rbind(dist_all, stab_all)
+
+writeVector(dist_all, file.path(out_samp_dir, "samples_disturbed.gpkg"), overwrite = TRUE)
+writeVector(stab_all,  file.path(out_samp_dir, "samples_stable.gpkg"),   overwrite = TRUE)
+writeVector(all_pts,   file.path(out_samp_dir, "samples_all.gpkg"),      overwrite = TRUE)
+
+sampling_summary <- data.frame(
+  bin               = bin_ids,
+  disturbed_pixels  = dist_counts,
+  sampled_per_bin   = sizes
+)
+write.csv(sampling_summary,
+          file.path(out_samp_dir, "sampling_summary.csv"),
+          row.names = FALSE)
+
+cat("Sampling saved:\n",
+    " - Outputs/Samples/samples_disturbed.gpkg\n",
+    " - Outputs/Samples/samples_stable.gpkg\n",
+    " - Outputs/Samples/samples_all.gpkg\n",
+    " - Outputs/Samples/sampling_summary.csv\n")
+
+# ---------------------------------------------------------
+# 3. Extract static predictors at sampled points
+# ---------------------------------------------------------
+pts <- vect("Outputs/Samples/samples_all.gpkg")
+
+clim_means <- list.files("Outputs/ClimateClimatology", pattern = "_mean\\.tif$", full.names = TRUE)
+prod_means <- list.files("Outputs/ProductivityClimatology", pattern = "_mean\\.tif$", full.names = TRUE)
+ghsl_mean  <- "Outputs/AnthroAligned/ghsl_builtup_mean_aligned_masked.tif"
+dist_files <- list.files("Outputs/AnthroAligned",
+                         pattern = "^dist_.*_aligned_masked\\.tif$",
+                         full.names = TRUE)
+
+pred_files <- c(clim_means, prod_means, ghsl_mean, dist_files)
+pred <- rast(pred_files)
+
+nm <- basename(pred_files)
+nm <- sub("\\.tif$", "", nm)
+nm <- sub("_aligned_masked$", "", nm)
+nm <- make.names(nm, unique = TRUE)
+names(pred) <- nm
+
+vals <- extract(pred, pts, ID = FALSE)
+df   <- cbind(as.data.frame(pts), vals)
+
+write.csv(df, "Outputs/Samples/samples_static_predictors.csv", row.names = FALSE)
+
+pts$..rowid <- NULL
+for (k in seq_along(nm)) pts[[nm[k]]] <- vals[[k]]
+writeVector(pts, "Outputs/Samples/samples_static_predictors.gpkg", overwrite = TRUE)
+
+cat("Static predictors saved:\n",
+    " - Outputs/Samples/samples_static_predictors.csv\n",
+    " - Outputs/Samples/samples_static_predictors.gpkg\n")
+
+# ---------------------------------------------------------
+# 4. Remove NAs and attach t0 (disturbed vs. matched stable)
+# ---------------------------------------------------------
+df  <- read.csv("Outputs/Samples/samples_static_predictors.csv")
+pts <- vect("Outputs/Samples/samples_all.gpkg")
+
+pred_cols_all <- setdiff(names(df), c("class","bin","x","y"))
+cc <- complete.cases(df[, pred_cols_all, drop = FALSE])
+
+df_clean  <- df[cc, ]
+pts_clean <- pts[cc, ]
+
+write.csv(df_clean, "Outputs/Samples/samples_static_predictors_clean.csv", row.names = FALSE)
+writeVector(pts_clean, "Outputs/Samples/samples_static_predictors_clean.gpkg", overwrite = TRUE)
+
+cat("Cleaned samples saved:\n",
+    " - Outputs/Samples/samples_static_predictors_clean.csv\n",
+    " - Outputs/Samples/samples_static_predictors_clean.gpkg\n")
+
+# Attach t0
+tsd   <- rast("Outputs/tsd_years.tif")
+ever  <- rast("Outputs/rasters_filtered/ever_disturbed_filtered.tif")
+lt    <- rast("Outputs/Core/landtendr_mang.tif")[["yod"]]
+ref_year <- as.integer(global(lt, "max", na.rm = TRUE)[1, 1])
+
+yod_last     <- round(ref_year - tsd)
+yod_last_fil <- mask(yod_last, ever)
+
+writeRaster(
+  yod_last_fil,
+  "Outputs/Core/yod_last_filtered.tif",
+  overwrite = TRUE, datatype = "INT2S",
+  gdal = c("COMPRESS=LZW","TILED=YES")
+)
+
+pts_clean <- vect("Outputs/Samples/samples_static_predictors_clean.gpkg")
+df_clean  <- read.csv("Outputs/Samples/samples_static_predictors_clean.csv")
+
+idx_dist <- which(df_clean$class == "disturbed")
+idx_stab <- which(df_clean$class == "stable")
+
+t0_dist <- extract(yod_last_fil, pts_clean[idx_dist, ], ID = FALSE)[, 1]
+
+t0 <- rep(NA_integer_, nrow(df_clean))
+t0[idx_dist] <- t0_dist
+
+set.seed(42)
+bins <- sort(unique(df_clean$bin))
+for (b in bins) {
+  d_in_bin <- idx_dist[df_clean$bin[idx_dist] == b]
+  s_in_bin <- idx_stab[df_clean$bin[idx_stab] == b]
+  pool <- t0[d_in_bin]
+  if (length(s_in_bin) > 0 && length(pool) > 0) {
+    t0[s_in_bin] <- sample(pool, length(s_in_bin), replace = TRUE)
+  }
+}
+
+df_t0  <- cbind(df_clean, t0 = t0)
+pts_t0 <- pts_clean; pts_t0$t0 <- t0
+
+write.csv(df_t0,  "Outputs/Samples/samples_static_with_t0.csv", row.names = FALSE)
+writeVector(pts_t0, "Outputs/Samples/samples_static_with_t0.gpkg", overwrite = TRUE)
+
+cat("t0 attached:\n",
+    " - Outputs/Core/yod_last_filtered.tif\n",
+    " - Outputs/Samples/samples_static_with_t0.csv\n",
+    " - Outputs/Samples/samples_static_with_t0.gpkg\n")
+
+# ---------------------------------------------------------
+# 5. Extract event-year values and compute anomalies
+# ---------------------------------------------------------
+df  <- read.csv("Outputs/Samples/samples_static_with_t0.csv", check.names = TRUE)
+pts <- vect("Outputs/Samples/samples_static_with_t0.gpkg")
+
+clim_dir <- "Outputs/ClimateAligned"
+prod_dir <- "Outputs/ProductivityAligned"
+
+clim_vars  <- c("def_", "pr_", "srad_", "tmax_", "tmin_", "vap_", "vpd_", "vs_")
+clim_files <- file.path(clim_dir, paste0(clim_vars, "_aligned_masked.tif"))
+
+prod_map <- c(
+  kndvi = file.path(prod_dir, "kndvi_aligned_masked.tif"),
+  npp   = file.path(prod_dir, "npp_aligned_masked.tif")
+)
+
+extract_by_t0 <- function(stack_file, pts, t0_vec, var_label) {
+  r <- rast(stack_file)
+  lyr_names <- names(r)
+  lyr_years <- suppressWarnings(as.integer(gsub("[^0-9]", "", lyr_names)))
+  if (any(is.na(lyr_years))) {
+    stop(sprintf("Layer names in %s do not contain years; rename layers.", stack_file))
+  }
+  out <- rep(NA_real_, length(t0_vec))
+  used_nearest <- integer(0)
+  uyrs <- sort(unique(t0_vec[is.finite(t0_vec)]))
+  for (yy in uyrs) {
+    idx_yr <- which(lyr_years == yy)
+    nearest <- FALSE
+    if (length(idx_yr) == 0) {
+      idx_yr <- which.min(abs(lyr_years - yy))
+      nearest <- TRUE
+    }
+    sel <- which(t0_vec == yy)
+    vals <- extract(r[[idx_yr]], pts[sel, ], ID = FALSE)[, 1]
+    out[sel] <- vals
+    if (nearest) used_nearest <- c(used_nearest, yy)
+  }
+  list(values = out,
+       years_without_exact = sort(unique(used_nearest)))
+}
+
+# Climate anomalies
+for (i in seq_along(clim_vars)) {
+  vname  <- clim_vars[i]
+  fstack <- clim_files[i]
+  cat("Event-year extraction (climate):", vname, "\n")
+  
+  ev <- extract_by_t0(fstack, pts, df$t0, vname)
+  df[[paste0(vname, "t0")]] <- ev$values
+  
+  mean_col <- paste0(vname, "mean")
+  if (!mean_col %in% names(df)) {
+    mean_col2 <- paste0(vname, "_mean")
+    mean_col  <- if (mean_col2 %in% names(df)) mean_col2 else mean_col
+  }
+  if (!mean_col %in% names(df)) stop("Cannot find mean column for ", vname)
+  
+  df[[paste0(vname, "anom")]] <- df[[paste0(vname, "t0")]] - df[[mean_col]]
+}
+
+# Productivity anomalies
+for (lab in names(prod_map)) {
+  fstack <- unname(prod_map[lab])
+  cat("Event-year extraction (productivity):", lab, "\n")
+  
+  ev <- extract_by_t0(fstack, pts, df$t0, lab)
+  df[[paste0(lab, "_t0")]] <- ev$values
+  
+  mean_col <- paste0(lab, "_mean")
+  if (!mean_col %in% names(df)) stop("Cannot find mean column for ", lab)
+  
+  df[[paste0(lab, "_anom")]] <- df[[paste0(lab, "_t0")]] - df[[mean_col]]
+}
+
+write.csv(df, "Outputs/Samples/samples_with_t0_and_anomalies.csv", row.names = FALSE)
+cat("Saved: Outputs/Samples/samples_with_t0_and_anomalies.csv\n")
+
+# ---------------------------------------------------------
+# 6. Build modelling table (standardised predictors)
+# ---------------------------------------------------------
+df <- read.csv("Outputs/Samples/samples_with_t0_and_anomalies.csv", check.names = TRUE)
+df$y <- as.integer(df$class == "disturbed")
+
+anom_cols <- grep("_anom$", names(df), value = TRUE)
+ghsl_col  <- grep("(?i)^ghsl.*mean$", names(df), value = TRUE)
+
+stopifnot(length(anom_cols) > 0, length(ghsl_col) >= 1)
+
+dist_raw <- grep("(?i)^dist", names(df), value = TRUE)
+if (length(dist_raw) == 0) dist_raw <- grep("(?i)dist", names(df), value = TRUE)
+if (length(dist_raw) > 0) {
+  num_mask <- vapply(df[dist_raw], is.numeric, logical(1))
+  dist_raw <- dist_raw[num_mask]
+  if (length(dist_raw) > 0) {
+    for (cn in dist_raw) df[[paste0("ln1p_", cn)]] <- log1p(df[[cn]])
+  } else {
+    dist_raw <- character(0)
+  }
+} else {
+  dist_raw <- character(0)
+}
+ln_dist_cols <- if (length(dist_raw)) paste0("ln1p_", dist_raw) else character(0)
+
+predictor_cols <- c(anom_cols, ghsl_col, ln_dist_cols)
+predictor_cols <- intersect(predictor_cols, names(df))
+
+keep <- complete.cases(df[, predictor_cols, drop = FALSE])
+dfm  <- df[keep, c("y","class","bin","t0", predictor_cols)]
+
+scaled <- scale(dfm[, predictor_cols])
+X <- as.data.frame(scaled)
+scaler <- list(center = attr(scaled, "scaled:center"),
+               scale  = attr(scaled, "scaled:scale"),
+               predictors = predictor_cols)
+
+df_model <- cbind(dfm[, c("y","class","bin","t0")], X)
+
+write.csv(df_model, "Outputs/ModelData/model_table_v1.csv", row.names = FALSE)
+saveRDS(scaler,      "Outputs/ModelData/model_table_v1_scaler.rds")
+
+cat("Model table saved: Outputs/ModelData/model_table_v1.csv\n")
+
+# ---------------------------------------------------------
+# 7. Baseline logistic model + 5-fold CV
+# ---------------------------------------------------------
+dfm <- read.csv("Outputs/ModelData/model_table_v1.csv", check.names = TRUE)
+dfm$bin <- as.factor(dfm$bin)
+
+pred_cols <- setdiff(names(dfm), c("y","class","bin","t0"))
+form <- as.formula(paste("y ~ factor(bin) +", paste(pred_cols, collapse = " + ")))
+
+mod <- glm(form, data = dfm, family = binomial())
+
+co <- summary(mod)$coefficients
+coef_tbl <- data.frame(
+  term    = rownames(co),
+  beta    = co[,1],
+  se      = co[,2],
+  z       = co[,3],
+  p       = co[,4],
+  OR      = exp(co[,1]),
+  OR_low  = exp(co[,1] - 1.96*co[,2]),
+  OR_high = exp(co[,1] + 1.96*co[,2]),
+  row.names = NULL
+)
+
+write.csv(coef_tbl, "Outputs/ModelResults/logit_coefficients_full.csv", row.names = FALSE)
+
+set.seed(42)
+K <- 5
+fold_id <- integer(nrow(dfm))
+for (b in levels(dfm$bin)) {
+  idx <- which(dfm$bin == b)
+  fold_id[idx] <- sample(rep(1:K, length.out = length(idx)))
+}
+
+cv_res <- data.frame(fold = integer(0), auc = numeric(0))
+pred_store <- data.frame(row = integer(0), fold = integer(0), y = integer(0), p = numeric(0))
+
+for (k in 1:K) {
+  tr <- dfm[fold_id != k, ]
+  te <- dfm[fold_id == k, ]
+  tr$bin <- factor(tr$bin, levels = levels(dfm$bin))
+  te$bin <- factor(te$bin, levels = levels(dfm$bin))
+  
+  mk <- glm(form, data = tr, family = binomial())
+  pk <- predict(mk, newdata = te, type = "response")
+  auc_k <- as.numeric(auc(te$y, pk))
+  
+  cv_res <- rbind(cv_res, data.frame(fold = k, auc = auc_k))
+  pred_store <- rbind(pred_store, data.frame(
+    row = as.integer(rownames(te)), fold = k, y = te$y, p = pk
+  ))
+}
+
+write.csv(cv_res,     "Outputs/ModelResults/logit_cv_auc.csv",          row.names = FALSE)
+write.csv(pred_store, "Outputs/ModelResults/logit_cv_predictions.csv",  row.names = FALSE)
+
+cat("Logistic model + CV outputs saved in Outputs/ModelResults\n")
+
+# ---------------------------------------------------------
+# 8. Sample-level dominant-driver attribution
+# ---------------------------------------------------------
+dfm <- read.csv("Outputs/ModelData/model_table_v1.csv", check.names = TRUE)
+dfm$bin <- as.factor(dfm$bin)
+
+pred_cols <- setdiff(names(dfm), c("y","class","bin","t0"))
+form <- as.formula(paste("y ~ factor(bin) +", paste(pred_cols, collapse = " + ")))
+mod  <- glm(form, data = dfm, family = binomial())
+
+X <- model.matrix(mod)
+beta <- coef(mod)
+
+is_bin <- grepl("^factor\\(bin\\)", colnames(X))
+keep_cols <- !(colnames(X) == "(Intercept)" | is_bin)
+Xp <- X[, keep_cols, drop = FALSE]
+bp <- beta[names(beta)[keep_cols]]
+
+contrib <- sweep(Xp, 2, bp, `*`)
+contrib <- as.data.frame(contrib)
+
+grp_clim <- c("def_anom","pr_anom","srad_anom","tmax_anom","tmin_anom","vap_anom","vpd_anom","vs_anom")
+grp_prod <- c("kndvi_anom","npp_anom")
+grp_anth <- c("ghsl_builtup_mean","ln1p_dist_lulc_wgs84","ln1p_dist_roads_wgs84","ln1p_dist_water_wgs84")
+
+grp_clim <- intersect(grp_clim, colnames(contrib))
+grp_prod <- intersect(grp_prod, colnames(contrib))
+grp_anth <- intersect(grp_anth, colnames(contrib))
+
+pos <- function(x) pmax(x, 0)
+score_clim <- rowSums(pos(as.matrix(contrib[, grp_clim, drop = FALSE])))
+score_prod <- rowSums(pos(as.matrix(contrib[, grp_prod, drop = FALSE])))
+score_anth <- rowSums(pos(as.matrix(contrib[, grp_anth, drop = FALSE])))
+
+scores <- cbind(climate = score_clim,
+                productivity = score_prod,
+                anthropogenic = score_anth)
+
+dom_idx <- apply(scores, 1, function(s) if (max(s) <= 0) NA_integer_ else which.max(s))
+dom_lab <- c("climate","productivity","anthropogenic")[dom_idx]
+
+p_hat <- predict(mod, type = "response")
+out   <- cbind(dfm[, c("y","class","bin","t0")], as.data.frame(scores), dom = dom_lab, p = p_hat)
+
+tab_overall <- out %>%
+  filter(y == 1) %>%
+  mutate(dom = ifelse(is.na(dom), "neutral/none", dom)) %>%
+  count(dom) %>%
+  mutate(share = n / sum(n))
+
+tab_by_bin <- out %>%
+  filter(y == 1) %>%
+  mutate(dom = ifelse(is.na(dom), "neutral/none", dom)) %>%
+  group_by(bin, dom) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(bin) %>%
+  mutate(share = n / sum(n))
+
+write.csv(out,         "Outputs/Attribution/samples_dominant_driver.csv",       row.names = FALSE)
+write.csv(tab_overall, "Outputs/Attribution/dominant_driver_overall.csv",       row.names = FALSE)
+write.csv(tab_by_bin,  "Outputs/Attribution/dominant_driver_by_bin.csv",        row.names = FALSE)
+
+cat("Sample-level dominant-driver results saved in Outputs/Attribution\n")
+
+# ---------------------------------------------------------
+# 9. Results figures and tables
+# ---------------------------------------------------------
+coef_tbl   <- read_csv("Outputs/ModelResults/logit_coefficients_full.csv", show_col_types = FALSE)
+cv_res     <- read_csv("Outputs/ModelResults/logit_cv_auc.csv",            show_col_types = FALSE)
+cv_pred    <- read_csv("Outputs/ModelResults/logit_cv_predictions.csv",    show_col_types = FALSE)
+dfm        <- read.csv("Outputs/ModelData/model_table_v1.csv", check.names = TRUE)
+dfm$bin    <- as.factor(dfm$bin)
+dfm$row_id <- seq_len(nrow(dfm))
+
+nice_lab <- c(
+  def_anom             = "\u0394DEF",
+  pr_anom              = "\u0394PR",
+  srad_anom            = "\u0394SRAD",
+  tmax_anom            = "\u0394TMAX",
+  tmin_anom            = "\u0394TMIN",
+  vap_anom             = "\u0394VAP",
+  vpd_anom             = "\u0394VPD",
+  vs_anom              = "\u0394VS",
+  kndvi_anom           = "\u0394kNDVI",
+  npp_anom             = "\u0394NPP",
+  ghsl_builtup_mean    = "BU",
+  ln1p_dist_lulc_wgs84 = "ln(1+D_EDGE)",
+  ln1p_dist_roads_wgs84= "ln(1+D_ROAD)",
+  ln1p_dist_water_wgs84= "ln(1+D_WATER)"
+)
+
+pred_groups <- tribble(
+  ~term,                  ~group,
+  "def_anom",             "Climate",
+  "pr_anom",              "Climate",
+  "srad_anom",            "Climate",
+  "tmax_anom",            "Climate",
+  "tmin_anom",            "Climate",
+  "vap_anom",             "Climate",
+  "vpd_anom",             "Climate",
+  "vs_anom",              "Climate",
+  "kndvi_anom",           "Productivity",
+  "npp_anom",             "Productivity",
+  "ghsl_builtup_mean",    "Anthropogenic",
+  "ln1p_dist_lulc_wgs84", "Anthropogenic",
+  "ln1p_dist_roads_wgs84","Anthropogenic",
+  "ln1p_dist_water_wgs84","Anthropogenic"
+)
+
+# AUC summary
+auc_full <- as.numeric(roc(cv_pred$y, cv_pred$p, quiet = TRUE)$auc)
+
+tbl_auc <- cv_res %>%
+  summarise(
+    K              = n(),
+    mean_AUC       = mean(auc),
+    sd_AUC         = sd(auc),
+    min_AUC        = min(auc),
+    max_AUC        = max(auc)
+  ) %>%
+  mutate(full_data_AUC = auc_full)
+
+write_csv(tbl_auc, "Outputs/Tables/Table_results_cv_auc_summary.csv")
+
+# ROC curves
+cv_pred <- cv_pred %>%
+  left_join(dfm %>% select(row_id, bin), by = c("row" = "row_id"))
+
+roc_list <- cv_pred %>% split(.$fold) %>%
+  lapply(function(d) roc(d$y, d$p, quiet = TRUE))
+
+roc_df <- bind_rows(lapply(seq_along(roc_list), function(k) {
+  r <- roc_list[[k]]
+  tibble(
+    fold = k,
+    tpr  = rev(r$sensitivities),
+    fpr  = rev(1 - r$specificities)
+  )
+}))
+
+p_roc <- ggplot(roc_df, aes(fpr, tpr, group = factor(fold))) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2) +
+  geom_line(alpha = 0.6) +
+  coord_equal() +
+  labs(x = "False positive rate", y = "True positive rate", title = "") +
+  annotate("text", x = 0.65, y = 0.15,
+           label = sprintf("AUC (CV): %.3f \u00B1 %.3f",
+                           mean(cv_res$auc), sd(cv_res$auc)),
+           hjust = 0, size = 3.5)
+
+ggsave("Outputs/Figures/fig_results_roc_cv.png", p_roc, width = 5.5, height = 5, dpi = 500)
+ggsave("Outputs/Figures/fig_results_roc_cv.pdf", p_roc, width = 5.5, height = 5)
+
+# Forest plot
+coef_clean <- coef_tbl %>%
+  filter(!str_detect(term, "^\\(Intercept\\)$"),
+         !str_detect(term, "^factor\\(bin\\)")) %>%
+  mutate(var = term,
+         label = recode(var, !!!nice_lab),
+         group = pred_groups$group[match(var, pred_groups$term)]) %>%
+  arrange(desc(abs(log(OR)))) %>%
+  mutate(label = factor(label, levels = rev(label)),
+         group = factor(group, levels = c("Anthropogenic","Climate","Productivity")))
+
+p_forest <- ggplot(coef_clean,
+                   aes(x = OR, y = label, xmin = OR_low, xmax = OR_high, color = group)) +
+  geom_vline(xintercept = 1, linetype = 2) +
+  geom_errorbarh(height = 0) +
+  geom_point(size = 2) +
+  scale_x_log10() +
+  labs(x = "Odds ratio (log scale)", y = NULL, title = "") +
+  theme(legend.title = element_blank())
+
+ggsave("Outputs/Figures/fig_results_forest_OR.png", p_forest, width = 6.5, height = 5, dpi = 500)
+ggsave("Outputs/Figures/fig_results_forest_OR.pdf", p_forest, width = 6.5, height = 5)
+
+tbl_coef_fmt <- coef_clean %>%
+  transmute(
+    predictor = as.character(label),
+    OR        = sprintf("%.3f", OR),
+    CI95      = sprintf("[%.3f, %.3f]", OR_low, OR_high),
+    z         = sprintf("%.2f", z),
+    p         = format.pval(p, digits = 3, eps = .001),
+    group     = as.character(group)
+  )
+write_csv(tbl_coef_fmt, "Outputs/Tables/Table_results_logit_predictors_OR.csv")
+
+# Dominant driver shares
+tab_overall <- read_csv("Outputs/Attribution/dominant_driver_overall.csv", show_col_types = FALSE)
+tab_by_bin  <- read_csv("Outputs/Attribution/dominant_driver_by_bin.csv",  show_col_types = FALSE)
+
+lev_dom <- c("anthropogenic","climate","productivity","neutral/none")
+lab_dom <- c("Anthropogenic","Climate","Productivity","Neutral/none")
+
+tab_overall$dom <- factor(tab_overall$dom, levels = lev_dom, labels = lab_dom)
+tab_by_bin$dom  <- factor(tab_by_bin$dom,  levels = lev_dom, labels = lab_dom)
+
+p_overall <- ggplot(tab_overall,
+                    aes(x = dom, y = share, fill = dom)) +
+  geom_col(width = 0.65) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(x = NULL, y = "Share of disturbed samples",
+       title = "A - Dominant driver (overall)") +
+  theme(legend.position = "none")
+
+p_bybin <- ggplot(tab_by_bin, aes(x = bin, y = share, fill = dom)) +
+  geom_col(position = "fill", width = 0.7) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(x = "YOD bin", y = "Composition",
+       title = "B - Dominant driver by disturbance timing") +
+  guides(fill = guide_legend(title = NULL)) +
+  theme(legend.position = "top")
+
+p_dom <- p_overall + p_bybin + plot_layout(widths = c(1, 2))
+ggsave("Outputs/Figures/fig_results_dominant_driver.png", p_dom, width = 9, height = 4.6, dpi = 500)
+ggsave("Outputs/Figures/fig_results_dominant_driver.pdf", p_dom, width = 9, height = 4.6)
+
+write_csv(tab_overall %>% arrange(desc(share)),
+          "Outputs/Tables/Table_results_dominant_driver_overall.csv")
+write_csv(tab_by_bin %>% arrange(bin, desc(share)),
+          "Outputs/Tables/Table_results_dominant_driver_bybin.csv")
+
+# Predicted probability distributions
+p_dist <- ggplot(cv_pred,
+                 aes(x = p, fill = factor(y, labels = c("Stable","Disturbed")))) +
+  geom_density(alpha = 0.35, adjust = 1) +
+  labs(x = "Predicted probability of disturbance", y = "Density",
+       fill = NULL, title = "") +
+  theme(legend.position = "top")
+
+ggsave("Outputs/Figures/fig_results_pred_prob_density.png", p_dist, width = 6.5, height = 4.5, dpi = 500)
+ggsave("Outputs/Figures/fig_results_pred_prob_density.pdf", p_dist, width = 6.5, height = 4.5)
+
+# AUC by bin
+tbl_bin_auc <- cv_pred %>%
+  group_by(bin) %>%
+  summarise(AUC = as.numeric(roc(y, p, quiet = TRUE)$auc)) %>%
+  arrange(bin)
+write_csv(tbl_bin_auc, "Outputs/Tables/Table_results_auc_by_bin.csv")
+
+# Combined ROC + probability distribution panels (A/B)
+perf_panels <- (p_roc | p_dist) +
+  plot_annotation(tag_levels = "A") &
+  theme(plot.tag = element_text(size = 16, face = "bold"))
+
+ggsave("Outputs/Figures/fig_perf_panels.png",
+       perf_panels, width = 12, height = 5.5, units = "in", dpi = 500)
+ggsave("Outputs/Figures/fig_perf_panels.pdf",
+       perf_panels, width = 12, height = 5.5, units = "in")
+
+cat("\nResults figures & tables written to Outputs/Figures and Outputs/Tables\n")
