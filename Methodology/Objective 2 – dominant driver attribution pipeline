@@ -1,0 +1,317 @@
+# 03_attribution_dominant_driver.R
+# Objective 2: Attribution analysis
+# - Build event-year anomalies (t0 - mean) for climate + productivity
+# - Standardise using model scaler and apply β·x (positive part only)
+# - Aggregate scores for climate / productivity / anthropogenic groups
+# - Derive pixel-wise dominant driver raster (0..3)
+# - Derive patch-majority dominant driver polygons
+
+rm(list = ls(all = TRUE)); gc()
+
+library(terra)
+
+terraOptions(
+  memfrac  = 0.70,
+  todisk   = TRUE,
+  progress = 1
+  # tempdir = "D:/terra_tmp"
+)
+
+# -------------------------------------------------
+# 1. Paths and basic inputs
+# -------------------------------------------------
+tmpl <- rast("Outputs/Core/landtendr_mang.tif")[["yod"]]              # template grid
+ever <- rast("Outputs/rasters_filtered/ever_disturbed_filtered.tif")  # 1/NA disturbed
+yod0 <- rast("Outputs/Core/yod_last_filtered.tif")                    # last-event YOD
+
+stopifnot(
+  compareGeom(tmpl, ever,  stopOnError = FALSE),
+  compareGeom(tmpl, yod0,  stopOnError = FALSE)
+)
+
+clim_mean_dir  <- "Outputs/ClimateClimatology"
+clim_stack_dir <- "Outputs/ClimateAligned"
+prod_mean_dir  <- "Outputs/ProductivityClimatology"
+prod_stack_dir <- "Outputs/ProductivityAligned"
+anth_dir       <- "Outputs/AnthroAligned"
+
+dir.create("Outputs/Attribution", showWarnings = FALSE, recursive = TRUE)
+anom_dir <- "Outputs/Attribution/anom"
+dir.create(anom_dir, showWarnings = FALSE, recursive = TRUE)
+
+# -------------------------------------------------
+# 2. Helpers
+# -------------------------------------------------
+align_to <- function(r, ref, method = "bilinear") {
+  if (compareGeom(r, ref, stopOnError = FALSE)) r else resample(r, ref, method = method)
+}
+
+# Event-year anomaly: (t0 value) - (mean), masked to disturbed pixels
+anom_to_disk <- function(mean_path, stack_path, yod_r, out_path, start_year = 2001) {
+  m  <- align_to(rast(mean_path),  yod_r, "bilinear")
+  s  <- align_to(rast(stack_path), yod_r, "bilinear")
+  nl <- nlyr(s)
+  y_min <- start_year
+  y_max <- start_year + nl - 1
+  
+  y_idx <- clamp(round(yod_r), y_min, y_max) - y_min + 1
+  
+  tmp <- app(
+    c(y_idx, m, s),
+    fun = function(v) {
+      ii <- as.integer(v[1]); mu <- v[2]
+      if (is.na(ii) || ii < 1) return(NA_real_)
+      v[2 + ii] - mu            # anomaly sign (t0 - mean)
+    },
+    filename = tempfile(fileext = ".tif"),
+    overwrite = TRUE,
+    wopt = list(
+      datatype = "FLT4S",
+      gdal     = c("COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_SAFER")
+    )
+  )
+  
+  mask(tmp, ever, filename = out_path, overwrite = TRUE,
+       wopt = list(
+         datatype = "FLT4S",
+         gdal     = c("COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_SAFER")
+       ))
+}
+
+pick1 <- function(dir, pattern) {
+  hits <- list.files(dir, pattern = pattern, full.names = TRUE)
+  if (!length(hits)) NA_character_ else hits[1]
+}
+
+# -------------------------------------------------
+# 3. Climate + productivity sources (2001–2023)
+# -------------------------------------------------
+vars <- c("def_","pr_","srad_","tmax_","tmin_","vap_","vpd_","vs_")
+
+mean_paths  <- setNames(character(length(vars)), vars)
+stack_paths <- setNames(character(length(vars)), vars)
+
+for (v in vars) {
+  mean_paths[[v]]  <- pick1(clim_mean_dir,  paste0("^", v, "+mean\\.tif$"))
+  stack_paths[[v]] <- pick1(clim_stack_dir, paste0("^", v, "+aligned_masked\\.tif$"))
+  if (any(is.na(c(mean_paths[[v]], stack_paths[[v]]))))
+    stop("Missing climate inputs for: ", v)
+}
+
+k_mean <- pick1(prod_mean_dir,  "^kndvi_mean\\.tif$")
+k_stk  <- pick1(prod_stack_dir, "^kndvi_aligned_masked\\.tif$")
+n_mean <- pick1(prod_mean_dir,  "^npp_mean\\.tif$")
+n_stk  <- pick1(prod_stack_dir, "^npp_aligned_masked\\.tif$")
+if (any(is.na(c(k_mean, k_stk, n_mean, n_stk))))
+  stop("Missing kNDVI/NPP means/stacks in Productivity*.")
+
+ghsl_mean_path <- file.path(anth_dir, "ghsl_builtup_mean_aligned_masked.tif")
+dist_edge_path <- file.path(anth_dir, "dist_lulc_wgs84_aligned_masked.tif")
+dist_road_path <- file.path(anth_dir, "dist_roads_wgs84_aligned_masked.tif")
+dist_watr_path <- file.path(anth_dir, "dist_water_wgs84_aligned_masked.tif")
+for (p in c(ghsl_mean_path, dist_edge_path, dist_road_path, dist_watr_path))
+  if (!file.exists(p)) stop("Missing: ", p)
+
+# -------------------------------------------------
+# 4. Build anomalies once to disk
+# -------------------------------------------------
+anom_files <- list(
+  def_anom    = file.path(anom_dir, "def_anom.tif"),
+  pr_anom     = file.path(anom_dir, "pr_anom.tif"),
+  srad_anom   = file.path(anom_dir, "srad_anom.tif"),
+  tmax_anom   = file.path(anom_dir, "tmax_anom.tif"),
+  tmin_anom   = file.path(anom_dir, "tmin_anom.tif"),
+  vap_anom    = file.path(anom_dir, "vap_anom.tif"),
+  vpd_anom    = file.path(anom_dir, "vpd_anom.tif"),
+  vs_anom     = file.path(anom_dir, "vs_anom.tif"),
+  kndvi_anom  = file.path(anom_dir, "kndvi_anom.tif"),
+  npp_anom    = file.path(anom_dir, "npp_anom.tif")
+)
+
+if (!file.exists(anom_files$def_anom))   anom_to_disk(mean_paths[["def_"]],  stack_paths[["def_"]],  yod0, anom_files$def_anom,  start_year = 2001)
+if (!file.exists(anom_files$pr_anom))    anom_to_disk(mean_paths[["pr_"]],   stack_paths[["pr_"]],   yod0, anom_files$pr_anom,   start_year = 2001)
+if (!file.exists(anom_files$srad_anom))  anom_to_disk(mean_paths[["srad_"]], stack_paths[["srad_"]], yod0, anom_files$srad_anom, start_year = 2001)
+if (!file.exists(anom_files$tmax_anom))  anom_to_disk(mean_paths[["tmax_"]], stack_paths[["tmax_"]], yod0, anom_files$tmax_anom, start_year = 2001)
+if (!file.exists(anom_files$tmin_anom))  anom_to_disk(mean_paths[["tmin_"]], stack_paths[["tmin_"]], yod0, anom_files$tmin_anom, start_year = 2001)
+if (!file.exists(anom_files$vap_anom))   anom_to_disk(mean_paths[["vap_"]],  stack_paths[["vap_"]],  yod0, anom_files$vap_anom,  start_year = 2001)
+if (!file.exists(anom_files$vpd_anom))   anom_to_disk(mean_paths[["vpd_"]],  stack_paths[["vpd_"]],  yod0, anom_files$vpd_anom,  start_year = 2001)
+if (!file.exists(anom_files$vs_anom))    anom_to_disk(mean_paths[["vs_"]],   stack_paths[["vs_"]],   yod0, anom_files$vs_anom,   start_year = 2001)
+if (!file.exists(anom_files$kndvi_anom)) anom_to_disk(k_mean, k_stk, yod0, anom_files$kndvi_anom, start_year = 2001)
+if (!file.exists(anom_files$npp_anom))   anom_to_disk(n_mean, n_stk,  yod0, anom_files$npp_anom,   start_year = 2001)
+
+# -------------------------------------------------
+# 5. Standardisation and β·x (positive part)
+# -------------------------------------------------
+scaler <- readRDS("Outputs/ModelData/model_table_v1_scaler.rds")  # list with $predictors, $center, $scale
+coefs  <- read.csv("Outputs/ModelResults/logit_coefficients_full.csv",
+                   check.names = FALSE)
+beta   <- setNames(coefs$beta, coefs$term)
+
+needed  <- scaler$predictors
+present <- c(names(anom_files),
+             "ghsl_builtup_mean",
+             "ln1p_dist_lulc_wgs84",
+             "ln1p_dist_roads_wgs84",
+             "ln1p_dist_water_wgs84")
+missing <- setdiff(needed, present)
+if (length(missing))
+  stop("Missing predictor rasters for mapping: ", paste(missing, collapse = ", "))
+
+std_pos_contrib <- function(r, name) {
+  z <- (r - scaler$center[[name]]) / scaler$scale[[name]]
+  c <- z * beta[[name]]
+  ifel(c > 0, c, 0)
+}
+
+score_clim_path <- "Outputs/Attribution/score_climate.tif"
+score_prod_path <- "Outputs/Attribution/score_productivity.tif"
+score_anth_path <- "Outputs/Attribution/score_anthropogenic.tif"
+
+zero <- tmpl; values(zero) <- 0
+writeRaster(zero, score_clim_path,
+            overwrite = TRUE,
+            wopt = list(datatype="FLT4S", gdal=c("COMPRESS=LZW","TILED=YES")))
+writeRaster(zero, score_prod_path,
+            overwrite = TRUE,
+            wopt = list(datatype="FLT4S", gdal=c("COMPRESS=LZW","TILED=YES")))
+writeRaster(zero, score_anth_path,
+            overwrite = TRUE,
+            wopt = list(datatype="FLT4S", gdal=c("COMPRESS=LZW","TILED=YES")))
+
+add_to_score <- function(score_path, add_layer) {
+  in_r   <- rast(score_path)
+  tmp_out <- tempfile(fileext = ".tif")
+  
+  app(
+    c(in_r, add_layer), sum,
+    filename = tmp_out, overwrite = TRUE,
+    wopt = list(
+      datatype = "FLT4S",
+      gdal     = c("COMPRESS=LZW","TILED=YES","BIGTIFF=IF_SAFER")
+    )
+  )
+  
+  writeRaster(
+    rast(tmp_out), score_path, overwrite = TRUE,
+    wopt = list(
+      datatype = "FLT4S",
+      gdal     = c("COMPRESS=LZW","TILED=YES","BIGTIFF=IF_SAFER")
+    )
+  )
+  invisible(TRUE)
+}
+
+# Climate
+add_to_score(score_clim_path, std_pos_contrib(rast(anom_files$def_anom),   "def_anom"))
+add_to_score(score_clim_path, std_pos_contrib(rast(anom_files$pr_anom),    "pr_anom"))
+add_to_score(score_clim_path, std_pos_contrib(rast(anom_files$srad_anom),  "srad_anom"))
+add_to_score(score_clim_path, std_pos_contrib(rast(anom_files$tmax_anom),  "tmax_anom"))
+add_to_score(score_clim_path, std_pos_contrib(rast(anom_files$tmin_anom),  "tmin_anom"))
+add_to_score(score_clim_path, std_pos_contrib(rast(anom_files$vap_anom),   "vap_anom"))
+add_to_score(score_clim_path, std_pos_contrib(rast(anom_files$vpd_anom),   "vpd_anom"))
+add_to_score(score_clim_path, std_pos_contrib(rast(anom_files$vs_anom),    "vs_anom"))
+
+# Productivity
+add_to_score(score_prod_path, std_pos_contrib(rast(anom_files$kndvi_anom), "kndvi_anom"))
+add_to_score(score_prod_path, std_pos_contrib(rast(anom_files$npp_anom),   "npp_anom"))
+
+# Anthropogenic
+ghsl_mean  <- mask(align_to(rast(ghsl_mean_path), tmpl, "bilinear"), ever)
+ln1p_edge  <- log1p(mask(align_to(rast(dist_edge_path), tmpl, "bilinear"), ever));  names(ln1p_edge)  <- "ln1p_dist_lulc_wgs84"
+ln1p_road  <- log1p(mask(align_to(rast(dist_road_path), tmpl, "bilinear"), ever));  names(ln1p_road)  <- "ln1p_dist_roads_wgs84"
+ln1p_water <- log1p(mask(align_to(rast(dist_watr_path), tmpl, "bilinear"), ever));  names(ln1p_water) <- "ln1p_dist_water_wgs84"
+
+add_to_score(score_anth_path, std_pos_contrib(ghsl_mean,  "ghsl_builtup_mean"))
+add_to_score(score_anth_path, std_pos_contrib(ln1p_edge,  "ln1p_dist_lulc_wgs84"))
+add_to_score(score_anth_path, std_pos_contrib(ln1p_road,  "ln1p_dist_roads_wgs84"))
+add_to_score(score_anth_path, std_pos_contrib(ln1p_water, "ln1p_dist_water_wgs84"))
+
+# -------------------------------------------------
+# 6. Dominant driver (pixel level, 0..3)
+# -------------------------------------------------
+scores <- c(
+  setNames(rast(score_clim_path), "clim"),
+  setNames(rast(score_prod_path), "prod"),
+  setNames(rast(score_anth_path), "anth")
+)
+
+dom <- app(
+  scores,
+  fun = function(v) {
+    if (all(!is.finite(v)) || all(is.na(v))) return(NA_integer_)
+    mx <- max(v, na.rm = TRUE)
+    if (!is.finite(mx) || mx <= 0) return(0L)
+    which.max(v)
+  },
+  filename = "Outputs/Attribution/dominant_driver_pixel.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "INT1U",
+    gdal     = c("COMPRESS=LZW","TILED=YES","BIGTIFF=IF_SAFER")
+  )
+)
+
+levels(dom) <- data.frame(
+  id   = c(0,1,2,3),
+  name = c("neutral/none","climate","productivity","anthropogenic")
+)
+
+cat("Saved pixel dominant driver: Outputs/Attribution/dominant_driver_pixel.tif\n")
+
+# -------------------------------------------------
+# 7. Patch-majority dominant driver polygons
+# -------------------------------------------------
+# Patch IDs over disturbed footprint
+patch_id <- patches(ever, directions = 8, zeroAsNA = TRUE)
+
+# numeric 0..3 codes for dom
+rcl_num <- matrix(c(
+  -Inf,  0.5, 0,
+   0.5,  1.5, 1,
+   1.5,  2.5, 2,
+   2.5,  Inf, 3
+), ncol = 3, byrow = TRUE)
+dom_num <- classify(dom, rcl = rcl_num)
+
+codes <- 0:3
+zlist <- lapply(codes, function(c) {
+  ind <- ifel(dom_num == c, 1, 0)
+  z   <- zonal(ind, patch_id, fun = "mean", na.rm = TRUE)
+  names(z)[2] <- paste0("p_", c)
+  z
+})
+
+zdf <- Reduce(function(a, b) merge(a, b, by = 1, all = TRUE), zlist)
+names(zdf)[1] <- "patch_id"
+
+pmat <- as.matrix(zdf[paste0("p_", codes)])
+imax <- max.col(pmat, ties.method = "first")
+zdf$dom_code <- codes[imax]
+
+pol <- as.polygons(patch_id, dissolve = TRUE)
+
+idcol <- names(pol)[1]
+names(pol)[names(pol) == idcol] <- "patch_id"
+
+pol$patch_id <- as.integer(pol$patch_id)
+zdf$patch_id <- as.integer(zdf$patch_id)
+zdf$dom_code <- as.integer(zdf$dom_code)
+
+pol <- merge(pol, zdf[, c("patch_id","dom_code")],
+             by.x = "patch_id", by.y = "patch_id", all.x = TRUE)
+
+pol$dom_code[is.na(pol$dom_code)] <- 0L
+pol$dom <- factor(
+  pol$dom_code,
+  levels = c(0,1,2,3),
+  labels = c("neutral/none","climate","productivity","anthropogenic")
+)
+
+writeVector(
+  pol,
+  "Outputs/Attribution/dominant_driver_patches.gpkg",
+  layer     = "patch_majority",
+  overwrite = TRUE
+)
+
+cat("Saved patch-majority layer: Outputs/Attribution/dominant_driver_patches.gpkg (layer = 'patch_majority')\n")
