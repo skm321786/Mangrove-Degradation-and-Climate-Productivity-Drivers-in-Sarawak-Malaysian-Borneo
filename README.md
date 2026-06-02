@@ -142,5 +142,5 @@ How to Cite
 Once the manuscript is accepted, please cite the published article. 
 
 A BibTeX entry and DOI will be added here after publication.
-
+(.)
 
